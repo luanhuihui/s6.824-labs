@@ -1,2 +1,7 @@
 pkg/
 *-handin.tar.gz
+
+# MapReduce generated files
+src/main/*.so
+src/main/mr-out-*
+src/main/mr-[0-9]*-[0-9]*
