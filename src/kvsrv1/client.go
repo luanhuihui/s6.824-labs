@@ -73,7 +73,9 @@ func (ck *Clerk) Put(key, value string, version rpc.Tversion) rpc.Err {
 		Value:   value,
 		Version: version,
 	}
-	
+
+	retried := false
+
 	for {
 		var reply rpc.PutReply
 		ok := ck.clnt.Call(
@@ -82,10 +84,15 @@ func (ck *Clerk) Put(key, value string, version rpc.Tversion) rpc.Err {
 			&args,
 			&reply,
 		)
-		if ok {
-			return reply.Err
+		if !ok {
+			retried = true
+			time.Sleep(100 * time.Millisecond)
+			continue
 		}
-		time.Sleep(100 * time.Millisecond)
+		if reply.Err == rpc.ErrVersion && retried {
+			return rpc.ErrMaybe
+		}
+		return reply.Err
 	}
 	return rpc.ErrNoKey
 }
