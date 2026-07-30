@@ -31,7 +31,54 @@ type Raft struct {
 	// Your data here (3A, 3B, 3C).
 	// Look at the paper's Figure 2 for a description of what
 	// state a Raft server must maintain.
+	currentTerm int
+	voutedFor int
+	role Role
 
+	electionDeadline time.Time
+}
+
+type RequestVoteArgs struct{
+	Term int
+	CandidateId int
+}
+
+type RequestVoteReply struct{
+	Term int
+	VoteGranted bool
+}
+
+type Role int
+
+const(
+	Follower Role = iota
+	Candidate
+	Leader
+)
+
+const(
+	heartbeatInterval = 100 * time.Millisecond
+	minElectionTimeout = 400 * time.Millisecond
+	electionJitter = 300 * time.Millisecond
+)
+
+func (rf *Raft) resetElectionDeadline(){
+	timeout := minElectionTimeout + time.Duration(rand.Int63n(int64(electionJitter)))
+	rf.electionDeadline = time.Now().Add(timeout)
+}
+
+func (rf *Raft) becomeFollwerLocked(term int) {
+	if term > rf.currentTerm{
+		rf.currentTerm = term
+		rf.voutedFor = -1
+	}
+
+	rf.role = Follower
+	rf.resetElectionDeadline
+}
+
+func (rf *Raft) becomeLeader(){
+	rf.role = Leader
 }
 
 // return currentTerm and whether this server
@@ -41,7 +88,9 @@ func (rf *Raft) GetState() (int, bool) {
 	var term int
 	var isleader bool
 	// Your code here (3A).
-	return term, isleader
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	return rf.currentTerm, rf.role == Leader
 }
 
 // save Raft's persistent state to stable storage,
@@ -116,6 +165,27 @@ type RequestVoteReply struct {
 // example RequestVote RPC handler.
 func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 	// Your code here (3A, 3B).
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+
+	reply.VoteGranted = false
+
+	if args.Term < rf.currentTerm{
+		reply.Term = rf.currentTerm
+		return
+	}
+
+	if args.Term > rf.currentTerm{
+		becomeFollwerLocked(args.term)
+	}
+
+	if rf.voutedFor == -1 || rf.voutedFor == args.CandidateId{
+		rf.voutedFor = args.CandidateId
+		reply.VoteGranted = true
+		rf.resetElectionDeadline
+	}
+
+	reply.Term = rf.currentTerm
 }
 
 // example code to send a RequestVote RPC to a server.
