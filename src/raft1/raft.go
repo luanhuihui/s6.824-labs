@@ -32,20 +32,10 @@ type Raft struct {
 	// Look at the paper's Figure 2 for a description of what
 	// state a Raft server must maintain.
 	currentTerm int
-	voutedFor int
+	votedFor int
 	role Role
 
 	electionDeadline time.Time
-}
-
-type RequestVoteArgs struct{
-	Term int
-	CandidateId int
-}
-
-type RequestVoteReply struct{
-	Term int
-	VoteGranted bool
 }
 
 type Role int
@@ -62,19 +52,19 @@ const(
 	electionJitter = 300 * time.Millisecond
 )
 
-func (rf *Raft) resetElectionDeadline(){
+func (rf *Raft) resetElectionDeadlineLocked(){
 	timeout := minElectionTimeout + time.Duration(rand.Int63n(int64(electionJitter)))
 	rf.electionDeadline = time.Now().Add(timeout)
 }
 
-func (rf *Raft) becomeFollwerLocked(term int) {
+func (rf *Raft) becomeFollowerLocked(term int) {
 	if term > rf.currentTerm{
 		rf.currentTerm = term
-		rf.voutedFor = -1
+		rf.votedFor = -1
 	}
 
 	rf.role = Follower
-	rf.resetElectionDeadline
+	rf.resetElectionDeadlineLocked()
 }
 
 func (rf *Raft) becomeLeader(){
@@ -85,8 +75,8 @@ func (rf *Raft) becomeLeader(){
 // believes it is the leader.
 func (rf *Raft) GetState() (int, bool) {
 
-	var term int
-	var isleader bool
+	// var term int
+	// var isleader bool
 	// Your code here (3A).
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
@@ -154,12 +144,16 @@ func (rf *Raft) Snapshot(index int, snapshot []byte) {
 // field names must start with capital letters!
 type RequestVoteArgs struct {
 	// Your data here (3A, 3B).
+	Term int
+	CandidateId int
 }
 
 // example RequestVote RPC reply structure.
 // field names must start with capital letters!
 type RequestVoteReply struct {
 	// Your data here (3A).
+	Term int
+	VoteGranted bool
 }
 
 // example RequestVote RPC handler.
@@ -176,18 +170,193 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 	}
 
 	if args.Term > rf.currentTerm{
-		becomeFollwerLocked(args.term)
+		rf.becomeFollowerLocked(args.Term)
 	}
 
-	if rf.voutedFor == -1 || rf.voutedFor == args.CandidateId{
-		rf.voutedFor = args.CandidateId
+	if rf.votedFor == -1 || rf.votedFor == args.CandidateId{
+		rf.votedFor = args.CandidateId
 		reply.VoteGranted = true
-		rf.resetElectionDeadline
+		rf.resetElectionDeadlineLocked()
 	}
 
 	reply.Term = rf.currentTerm
 }
 
+type AppendEntriesArgs struct{
+	Term int
+	LeaderId int
+}
+
+type AppendEntriesReply struct{
+	Term int
+	Success bool
+}
+
+
+func (rf *Raft) AppendEntries(
+	args *AppendEntriesArgs,
+	reply *AppendEntriesReply,
+) {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+
+	reply.Success = false
+	
+	if args.Term < rf.currentTerm{
+		reply.Term = rf.currentTerm
+		return
+	}
+
+	if args.Term > rf.currentTerm{
+		rf.currentTerm = args.Term
+		rf.votedFor = -1
+	}
+
+	rf.role = Follower
+	rf.resetElectionDeadlineLocked()
+	
+	reply.Term = rf.currentTerm
+	reply.Success = true
+}
+
+/**
+	发送心跳需要拿到peer数组的内容，内部保存了对应rpc客户端连接，ip和tcp连接等等信息
+**/
+func (rf *Raft) sendAppendEntries(
+	server int,
+	args *AppendEntriesArgs,
+	reply *AppendEntriesReply,
+) bool{
+	return rf.peers[server].Call(
+		"Raft.AppendEntries",
+		args,
+		reply,
+	)
+}
+
+// 发起选举
+func (rf *Raft) startElection(){
+	//存在竞争窗口，选举器校验资格通过后，可能会被并发修改角色或者选举ddl（判断shouldStart后执行选举前收到心跳）
+	rf.mu.Lock()
+	if rf.role == Leader || time.Now().Before(rf.electionDeadline){
+		rf.mu.Unlock()
+		return
+	}
+	/***
+		1.加锁
+		2.切换身份为candidate，任期++
+		3.投票给自己
+		4.重置election ddl
+		5.解锁
+		6.广播RequestVote
+	**/
+
+	//不能在这里defer rf.mu.Unlock()，因为我们需要先解锁再广播，而非最后统一解锁
+	rf.role = Candidate
+	rf.currentTerm++
+	rf.votedFor = rf.me
+	rf.resetElectionDeadlineLocked()
+
+	electionTerm := rf.currentTerm
+	votes := 1
+	
+	rf.mu.Unlock()
+
+	for peer := range rf.peers{
+		if peer == rf.me{
+			continue
+		}
+
+		go func(server int){
+			args := RequestVoteArgs{
+				Term: electionTerm,
+				CandidateId: rf.me,
+			}
+
+			var reply RequestVoteReply
+
+			if !rf.sendRequestVote(server, &args, &reply){
+				return
+			}
+
+			rf.mu.Lock()
+			defer rf.mu.Unlock()
+
+			if reply.Term > rf.currentTerm{
+				rf.becomeFollowerLocked(reply.Term)
+				return
+			}
+
+			if rf.role != Candidate || rf.currentTerm != electionTerm{
+				return
+			}
+
+			if reply.VoteGranted{
+				votes++
+
+				if votes >= len(rf.peers) / 2 + 1{
+					rf.becomeLeader()
+					go rf.broadcastHeartbeat()
+				}
+			}
+
+		}(peer)
+	}
+}
+
+func (rf *Raft) broadcastHeartbeat(){
+	//判断leader和获取term要加锁，防止goroutine并发读写
+	rf.mu.Lock()
+	if rf.role != Leader{
+		rf.mu.Unlock()
+		return
+	}
+
+	term := rf.currentTerm
+	rf.mu.Unlock()
+
+
+	for peer := range rf.peers{
+		if peer == rf.me{
+			continue
+		}
+
+		go func(server int){
+			args := AppendEntriesArgs{
+				Term: term,
+				LeaderId: rf.me,
+			}
+			var reply AppendEntriesReply
+
+			ok := rf.sendAppendEntries(server, &args, &reply)
+			if !ok {
+				return
+			}
+
+			rf.mu.Lock()
+			defer rf.mu.Unlock()
+
+			if reply.Term > rf.currentTerm{
+				rf.becomeFollowerLocked(reply.Term)
+			}
+		}(peer)
+	}
+}
+
+func (rf *Raft) heartbeatTicker(){
+	for{
+		time.Sleep(heartbeatInterval)
+
+		rf.mu.Lock()
+		isLeader := rf.role == Leader
+		rf.mu.Unlock()
+
+		//依旧存在竞争窗口，不过广播心跳的逻辑中本身就会先判断身份
+		if isLeader{
+			rf.broadcastHeartbeat()
+		}
+	}
+}
 // example code to send a RequestVote RPC to a server.
 // server is the index of the target server in rf.peers[].
 // expects RPC arguments in args.
@@ -245,11 +414,21 @@ func (rf *Raft) Start(command interface{}) (int, int, bool) {
 
 func (rf *Raft) ticker() {
 	for true {
-
 		// Your code here (3A)
 		// Check if a leader election should be started.
 
+	
+		time.Sleep(10 * time.Millisecond)
 
+		rf.mu.Lock()
+		shouldStart := rf.role != Leader && time.Now().After(rf.electionDeadline)
+		rf.mu.Unlock()
+		
+		//注意：此处存在竞争窗口
+		if shouldStart{
+			rf.startElection()
+		}
+	
 		// pause for a random amount of time between 50 and 350
 		// milliseconds.
 		ms := 50 + (rand.Int63() % 300)
@@ -274,13 +453,19 @@ func Make(peers []*labrpc.ClientEnd, me int,
 	rf.me = me
 
 	// Your initialization code here (3A, 3B, 3C).
+	rf.votedFor = -1
+	rf.role = Follower
 
 	// initialize from state persisted before a crash
 	rf.readPersist(persister.ReadRaftState())
-
 	// start ticker goroutine to start elections
+	rf.mu.Lock()
+	rf.resetElectionDeadlineLocked()
+	rf.mu.Unlock()
+
 	go rf.ticker()
 
+	go rf.heartbeatTicker()
 
 	return rf
 }
